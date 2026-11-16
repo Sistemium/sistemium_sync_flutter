@@ -597,6 +597,7 @@ class BackendNotifier extends ChangeNotifier {
           SyncLogger.log(
             '[$tableName] onData: Got response, starting transaction',
           );
+          var syncAgain = false;
           await _db!.writeTransaction((tx) async {
             // Check for new unsynced data that appeared during fetch
             SyncLogger.log('[$tableName] onData: Checking unsynced...');
@@ -609,16 +610,10 @@ class BackendNotifier extends ChangeNotifier {
 
             if (unsynced.isNotEmpty) {
               SyncLogger.log(
-                '[$tableName] onData: Found ${unsynced.length} unsynced records, requeueing',
+                '[$tableName] onData: Found ${unsynced.length} unsynced records, syncing the table again',
               );
               more = false;
-              // Add table sync back to queue to handle the new unsynced data
-              _addToSyncQueue(
-                SyncQueueItem(
-                  method: 'syncTable',
-                  arguments: {'tableName': tableName},
-                ),
-              );
+              syncAgain = true;
               return;
             }
 
@@ -680,6 +675,20 @@ ON CONFLICT($pk) DO UPDATE SET $updates;
             }
           });
           SyncLogger.log('[$tableName] onData: Transaction complete');
+          // The table is synced again to send the new unsynced rows and read
+          // this answer once more. Asked for here, the transaction over: a queue
+          // at rest starts at once, and what it starts inside a write
+          // transaction runs in that transaction's zone, where sqlite_async
+          // refuses every statement on the database (LockError). The sync was
+          // then dropped, whenever an app had called syncTable itself.
+          if (syncAgain) {
+            _addToSyncQueue(
+              SyncQueueItem(
+                method: 'syncTable',
+                arguments: {'tableName': tableName},
+              ),
+            );
+          }
         },
       );
       SyncLogger.log('[$tableName] Fetch iteration complete, more: $more');
@@ -1097,10 +1106,25 @@ ON CONFLICT($pk) DO UPDATE SET $updates;
     }
   }
 
+  /// Replaces each table of the job with what was downloaded into its shadow.
+  ///
+  /// A row waiting to be sent stays as it is: the server has not seen it, and
+  /// the download holds the server's version of it, or none. The table is
+  /// replaced around such rows, and synced once more after the job, which sends
+  /// them and reads on from where the table stood, as after any send.
+  ///
+  /// Until 2.11.1 a table with such a row was left out "to resume", while the
+  /// shadows were dropped all the same and the RulesBoard rows were gone: the
+  /// download was lost, the table kept the rows the server no longer has and
+  /// never got those only a whole download brings. On a phone the job runs in
+  /// the queue, so the send of a row written while it downloads waits behind
+  /// it, and the row is still unsynced here.
   Future<void> _compareAndCleanup(
     SqliteDatabase db,
     List<Map<String, dynamic>> shadowTables,
   ) async {
+    final keptUnsyncedRows = <String>[];
+
     // Replace original tables with shadow tables
     await db.writeTransaction((tx) async {
       for (final shadowEntry in shadowTables) {
@@ -1123,46 +1147,41 @@ ON CONFLICT($pk) DO UPDATE SET $updates;
         final unsyncedCheck = await tx.getAll(
           'SELECT 1 FROM "$tableName" WHERE is_unsynced = 1 LIMIT 1',
         );
+        final keepsUnsynced = unsyncedCheck.isNotEmpty;
 
-        if (unsyncedCheck.isNotEmpty) {
-          if (kDebugMode) {
-            SyncLogger.log(
-              'Found unsynced data in $tableName, queueing sync and will resume RulesBoard processing',
-            );
-          }
-          // Queue sending unsynced data for this table
-          _addToSyncQueue(
-            SyncQueueItem(
-              method: 'sendUnsynced',
-              arguments: {'tableName': tableName},
-            ),
-          );
-          // Queue processing RulesBoard again to resume after unsynced data is sent
-          _addToSyncQueue(
-            SyncQueueItem(
-              method: 'syncTable',
-              arguments: {'tableName': 'RulesBoard'},
-            ),
-          );
-          continue;
-        }
-
-        // Truncate original table
         if (kDebugMode) {
-          SyncLogger.log('Truncating $tableName and copying from shadow');
+          SyncLogger.log(
+            keepsUnsynced
+                ? 'Found unsynced data in $tableName: replacing the table around those rows'
+                : 'Truncating $tableName and copying from shadow',
+          );
         }
-        // Workaround: SQLite watch stream bug - DELETE without WHERE clause doesn't trigger watch
-        // Adding WHERE 1=1 ensures the watch stream is notified of the deletion
-        await tx.execute('DELETE FROM "$tableName" WHERE 1=1');
 
-        // Copy all data from shadow to original
+        // Every row but those waiting to be sent goes. The WHERE clause also
+        // matters when all of them go: SQLite truncates a table on a DELETE
+        // without one, and a truncation does not notify the watch streams.
+        await tx.execute('DELETE FROM "$tableName" WHERE is_unsynced IS NOT 1');
+
+        // Copy all data from shadow to original, but for the rows kept above
         final columns = await tx.getAll('PRAGMA table_info("$tableName")');
         final columnNames = columns.map((c) => '"${c['name']}"').join(', ');
 
         await tx.execute('''
           INSERT INTO "$tableName" ($columnNames)
-          SELECT $columnNames FROM "${tableName}_shadow"
+          SELECT $columnNames FROM "${tableName}_shadow" AS downloaded
+          WHERE NOT EXISTS (
+            SELECT 1 FROM "$tableName" AS kept WHERE kept._id = downloaded._id
+          )
         ''');
+
+        if (keepsUnsynced) {
+          // Its last_received_ts stays where it was. The download may hold a
+          // newer version of a kept row, and the read that follows the send
+          // must still bring it: with the shadow's ts it would be passed over,
+          // and a change the server refused would stay on this device.
+          keptUnsyncedRows.add(tableName);
+          continue;
+        }
 
         // Update syncing_table with last_received_ts from shadow
         final shadowSyncInfo = await tx.getAll(
@@ -1186,6 +1205,15 @@ ON CONFLICT($pk) DO UPDATE SET $updates;
 
     // Step 9: Drop shadow tables
     await _dropShadowTables(db, shadowTables);
+
+    // Step 10: Sync the tables that kept unsynced rows. Asked for here, with the
+    // job done and no transaction open (see _syncTableNow on why not inside
+    // one). A send that fails ends that sync, and the rows wait for the next.
+    for (final tableName in keptUnsyncedRows) {
+      _addToSyncQueue(
+        SyncQueueItem(method: 'syncTable', arguments: {'tableName': tableName}),
+      );
+    }
   }
 
   Future<void> _dropShadowTables(

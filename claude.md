@@ -287,6 +287,12 @@ When backend permissions change:
 5. User now sees only permitted data
 ```
 
+A row waiting to be sent (`is_unsynced = 1`) is not replaced: the table is
+replaced around it, keeps its `last_received_ts`, and is synced once more after
+the job, which sends the row and reads on from there (`_compareAndCleanup`).
+The job runs in the sync queue, so the send of a row written while it downloads
+waits behind it: such rows are the usual case, not a rare one.
+
 ## Code Generation
 
 Generate database schema from backend:
@@ -439,6 +445,7 @@ handled as before, with the ts alone.
 
 ## Version History
 
+**v2.11.1** - A table downloaded again (RulesBoard) is replaced also when it has rows waiting to be sent, around those rows: before, its download was thrown away. A table sync asked for while that table is read runs also when the queue is at rest (it failed with a LockError)
 **v2.11.0** - A send's reply settles each row with the server's stored row, not only its ts (`lib/sent_rows.dart`)
 **v2.5.7** - Complete sqlite_async API wrappers, ts field protection
 **v2.5.6** - Simplified wrapper methods to match sqlite_async exactly
