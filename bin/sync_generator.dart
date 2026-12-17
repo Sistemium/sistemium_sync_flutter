@@ -21,7 +21,6 @@ void main(List<String> args) async {
 
   try {
     print(modelsUrl);
-    print(authToken != null ? {'Authorization': authToken} : null);
     final headers = <String, String>{'appid': targetAppId};
     if (authToken != null) headers['Authorization'] = authToken;
 
