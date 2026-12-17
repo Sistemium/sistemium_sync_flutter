@@ -306,6 +306,20 @@ dart run sistemium_sync_flutter:sync_generator <server_url> <app_id> [auth_token
 - `PregeneratedMigrations` - SQLite schema migrations
 - `MetaEntity` - Syncable column definitions
 
+**A step that adds a column** is written as
+`await _addColumnIfMissing(tx, '<Table>', '<column>', r'''ALTER TABLE ...''');`,
+and the file gets that helper once, after its classes. A field that leaves the
+model keeps its column on every device that had it: no step drops a column. The
+server compares a model version only with the one before it, so a field of that
+name added again is `ADD COLUMN` again, which fails on those devices ("duplicate
+column name"), rolls the whole migration back and leaves the database unopened.
+Only the device knows what its table holds, so the helper asks it
+(`PRAGMA table_info`) and adds the column only when it is not there; a column
+that is there is kept as it is. The helper is in the generated file, not in
+`lib/`: a generated file works with whichever version of this package the app
+pins. Every other statement is written as the server stored it. The generator's
+output is covered by `test/sync_generator_test.dart`.
+
 ## Integration Guide
 
 ### 1. Add Dependency
@@ -445,6 +459,7 @@ handled as before, with the ts alone.
 
 ## Version History
 
+**v2.11.2** - sync_generator writes a step that adds a column with a check (`_addColumnIfMissing`, in the generated file): a column a device still has from a field that left the model no longer stops its database from opening. The generator no longer prints the access token it sends
 **v2.11.1** - A table downloaded again (RulesBoard) is replaced also when it has rows waiting to be sent, around those rows: before, its download was thrown away. A table sync asked for while that table is read runs also when the queue is at rest (it failed with a LockError)
 **v2.11.0** - A send's reply settles each row with the server's stored row, not only its ts (`lib/sent_rows.dart`)
 **v2.5.7** - Complete sqlite_async API wrappers, ts field protection

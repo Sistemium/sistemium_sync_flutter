@@ -1,3 +1,8 @@
+## 2.11.2
+
+* FIX: a generated step adds a column only when the table does not have it. A field that leaves the model keeps its column on every device that had it, because no step drops a column. When a field of that name came back, the step's `ADD COLUMN` failed there ("duplicate column name"), the migration was rolled back and the database did not open. The check is in the generated file itself (`_addColumnIfMissing`), so it needs nothing new from this package: regenerate the schema to get it.
+* The generator no longer prints the access token it sends.
+
 ## 2.11.0
 
 * FIX: a row's next send no longer clears what the server filled on insert. The POST /data reply's ts used to go into the local row alone, so the copy held the server's version with a hook's document number (INC, TASK) still empty, and its next save cleared the number on the server. Rows now take the reply's `stored` row with the ts (servers from 2026-11 send it; older ones work as before).

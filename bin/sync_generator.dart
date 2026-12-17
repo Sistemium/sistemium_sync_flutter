@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:http/http.dart' as http;
 
-void main(List<String> args) async {
+Future<void> main(List<String> args) async {
   if (args.length < 2 || args.length > 4) {
     print('Usage: dart sync_generator.dart <server_url> <app_id> [auth_token] [output_path]');
     exit(1);
@@ -95,6 +95,7 @@ void main(List<String> args) async {
     );
     buffer.writeln('  @override');
     buffer.writeln('  final SqliteMigrations migrations = SqliteMigrations()');
+    var needsAddColumnIfMissing = false;
     for (final modelData in appModels) {
       final int currentVersion = modelData['version'];
       final List<dynamic> clientMigrationDdls =
@@ -104,26 +105,28 @@ void main(List<String> args) async {
       buffer.writeln('    ..add(SqliteMigration(');
       buffer.writeln('      $currentVersion,');
       buffer.writeln('      (tx) async {');
-      generateSqlExecutionCode(
+      final addsColumn = generateSqlExecutionCode(
         clientMigrationDdls,
         buffer,
         8,
         "client_migration",
         currentVersion,
       );
+      if (addsColumn) needsAddColumnIfMissing = true;
       buffer.writeln('      },');
       buffer.writeln('    ))');
     }
     buffer.writeln('    ..createDatabase = SqliteMigration(');
     buffer.writeln('      $latestVersion,');
     buffer.writeln('      (tx) async {');
-    generateSqlExecutionCode(
+    final createAddsColumn = generateSqlExecutionCode(
       latestClientCreateDdls,
       buffer,
       8,
       "client_create",
       latestVersion,
     );
+    if (createAddsColumn) needsAddColumnIfMissing = true;
     buffer.writeln('      },');
     buffer.writeln('    );');
     buffer.writeln('}');
@@ -171,6 +174,8 @@ void main(List<String> args) async {
     buffer.writeln('}');
     buffer.writeln();
 
+    if (needsAddColumnIfMissing) buffer.write(addColumnIfMissingSource);
+
     final outputFile = File(outputFilePath);
     await outputFile.writeAsString(buffer.toString());
     print('Successfully generated $outputFilePath');
@@ -181,7 +186,49 @@ void main(List<String> args) async {
   }
 }
 
-void generateSqlExecutionCode(
+/// The statement the server writes for a field that is new in a model version
+/// (sistemium_sync_service, model_setup.ts): one table, one column, nothing
+/// else. Only names that need no escaping in a Dart string are taken.
+final _addColumnStatement = RegExp(
+  r'^ALTER TABLE "([A-Za-z0-9_]+)" ADD COLUMN "([A-Za-z0-9_]+)" [^;]+;$',
+);
+
+/// What a generated file gets, once, when one of its steps adds a column.
+///
+/// A field that leaves the model keeps its column on every device that had
+/// it: no step ever drops a column. The server compares a model version only
+/// with the one before it, so when a field of that name comes back it writes
+/// ADD COLUMN again. On those devices the statement fails ("duplicate column
+/// name"), the whole migration is rolled back and the database no longer
+/// opens. Only the device knows what its table holds, so the check is made
+/// there: a step adds a column only when the table does not have it.
+///
+/// It is written into the generated file, not kept in this package's lib/:
+/// a generated file then works with whichever version of the package the app
+/// pins.
+const addColumnIfMissingSource = r'''
+/// Adds a column unless the table already has one of that name.
+///
+/// A field that left the model keeps its column on the device, so a field of
+/// that name added again finds the column there. The column that is there is
+/// kept as it is.
+Future<void> _addColumnIfMissing(
+  SqliteWriteContext tx,
+  String table,
+  String column,
+  String sql,
+) async {
+  final columns = await tx.getAll('PRAGMA table_info("$table")');
+  final name = column.toLowerCase();
+  if (columns.any((c) => (c['name'] as String).toLowerCase() == name)) return;
+  await tx.execute(sql);
+}
+''';
+
+/// Writes the statements of one step, or of the create script, into [buffer].
+/// Returns whether one of them is written as `_addColumnIfMissing`, so the
+/// file needs [addColumnIfMissingSource].
+bool generateSqlExecutionCode(
   List<dynamic> ddlObjects,
   StringBuffer buffer,
   int indentLevel,
@@ -189,7 +236,8 @@ void generateSqlExecutionCode(
   int version,
 ) {
   final indent = ' ' * indentLevel;
-  if (ddlObjects.isEmpty) return;
+  var addsColumn = false;
+  if (ddlObjects.isEmpty) return addsColumn;
   for (final ddlObject in ddlObjects) {
     if (ddlObject is! Map<String, dynamic>) {
       print(
@@ -207,7 +255,15 @@ void generateSqlExecutionCode(
       continue;
     }
     final escapedSql = escapeSqlString(sql.trim());
-    if (type == 'execute') {
+    final addColumn = type == 'execute'
+        ? _addColumnStatement.firstMatch(sql.trim())
+        : null;
+    if (addColumn != null) {
+      buffer.writeln(
+        "${indent}await _addColumnIfMissing(tx, '${addColumn[1]}', '${addColumn[2]}', r'''$escapedSql''');",
+      );
+      addsColumn = true;
+    } else if (type == 'execute') {
       buffer.writeln("${indent}await tx.execute(r'''$escapedSql''');");
     } else if (type == 'batch') {
       final params = ddlObject['params'];
@@ -229,6 +285,7 @@ void generateSqlExecutionCode(
       buffer.writeln("${indent}await tx.execute(r'''$escapedSql''');");
     }
   }
+  return addsColumn;
 }
 
 String escapeSqlString(String sql) => sql.replaceAll("'''", "'''\"'\"'\"'''");
